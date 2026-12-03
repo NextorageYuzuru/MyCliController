@@ -9,6 +9,8 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, execFile, execFileSync } = require('child_process');
 
+const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
 const PORT = Number(process.env.CLICTRL_PORT) || 47821;
 const APP_DIR = __dirname;
 const DATA_DIR = path.join(APP_DIR, 'data');
@@ -40,7 +42,16 @@ function freshPath() {
 }
 function findClaude() {
   if (process.env.CLAUDE_BIN) return { bin: process.env.CLAUDE_BIN, pre: [] };
-  if (process.platform !== 'win32') return { bin: 'claude', pre: [] };
+  if (!IS_WIN) {
+    // Launched from Finder / an .app, PATH is only /usr/bin:/bin:… — add the usual install places of claude and node.
+    const home = os.homedir();
+    const extra = [path.join(home, '.local', 'bin'), path.join(home, '.claude', 'local'), '/opt/homebrew/bin', '/usr/local/bin', path.dirname(process.execPath)];
+    const dirs = (process.env.PATH || '').split(':').filter(Boolean);
+    for (const d of extra) if (!dirs.includes(d)) dirs.push(d);
+    process.env.PATH = dirs.join(':');
+    for (const d of dirs) { const exe = path.join(d, 'claude'); try { fs.accessSync(exe, fs.constants.X_OK); return { bin: exe, pre: [] }; } catch {} }
+    return { bin: 'claude', pre: [] };
+  }
   const dirs = freshPath();
   process.env.PATH = dirs.join(';'); // also helps everything we spawn (claude's own tools, a restarted server)
   const home = os.homedir();
@@ -121,6 +132,7 @@ function parseLines(text, dropFirst, dropLast) {
 }
 function cleanUserText(t) {
   t = String(t || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '');
+  t = t.replace(/^\s*\[旁支提問 \/btw：[^\]]*\]\s*/, '〔btw〕'); // a /btw question (see btwAsk): keep only a short mark
   const cn = t.match(/<command-name>([^<]*)<\/command-name>/);
   if (cn) { const a = t.match(/<command-args>([\s\S]*?)<\/command-args>/); return (cn[1] + ' ' + (a ? a[1] : '')).trim(); }
   const so = t.match(/<local-command-std(?:out|err)>([\s\S]*?)<\/local-command-std(?:out|err)>/);
@@ -189,7 +201,7 @@ async function scanAll() {
   }
   for (const id of [...scanIndex.keys()]) if (!seen.has(id)) scanIndex.delete(id);
 }
-function isScratch(cwd) { return /[\\/]AppData[\\/]/i.test(cwd || ''); }
+function isScratch(cwd) { return /[\\/]AppData[\\/]/i.test(cwd || '') || /\/Library\/Application Support\/Claude\//.test(cwd || ''); }
 
 // ---------- Claude Desktop metadata (archived / deleted flags, titles) ----------
 // Desktop keeps one local_<id>.json per session (with cliSessionId, isArchived, title) and deleted_<cliId> markers.
@@ -199,6 +211,7 @@ function deskRoots() {
   const la = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const ra = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   const roots = [path.join(ra, 'Claude', 'claude-code-sessions')];
+  if (IS_MAC) roots.push(path.join(os.homedir(), 'Library', 'Application Support', 'Claude', 'claude-code-sessions'));
   for (const [base, sub] of [[path.join(la, 'Claude-Data'), 'claude-code-sessions'], [path.join(la, 'Packages'), path.join('LocalCache', 'Roaming', 'Claude', 'claude-code-sessions')]]) {
     try { for (const d of fs.readdirSync(base)) if (/^claude/i.test(d)) roots.push(path.join(base, d, sub)); } catch {}
   }
@@ -233,6 +246,7 @@ async function listSessions() {
   for (const r of Object.values(store.sessions)) if (r.createdAt) ids.add(r.id);
   const out = [];
   for (const id of ids) {
+    if (isBtwThread(id)) continue; // a /btw side thread: not a conversation of its own until it is promoted
     const s = scanIndex.get(id), r = store.sessions[id] || {}, info = (s && s.info) || {};
     const cwd = info.cwd || r.cwd || '';
     const dm = desk.meta.get(id);
@@ -417,14 +431,7 @@ async function sendMessage(id, text, images, opts = {}) {
   const r = rec(id);
   if (!r.cwd) r.cwd = sessionCwd(id);
   if (!r.cwd || !fs.existsSync(r.cwd)) throw new Error('工作資料夾不存在: ' + (r.cwd || '(未設定)'));
-  const content = [];
-  for (const im of images || []) {
-    if (!im) continue;
-    const title = String(im.name || '').slice(0, 200) || undefined;
-    if (im.kind === 'pdf' && im.data) content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: im.data }, title });
-    else if (im.kind === 'text' && typeof im.text === 'string') content.push({ type: 'document', source: { type: 'text', media_type: 'text/plain', data: im.text }, title });
-    else if (!im.kind && im.data) content.push({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } });
-  }
+  const content = contentBlocks(images);
   if (text) content.push({ type: 'text', text });
   if (!content.length) throw new Error('空白訊息');
   const userLine = JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: id }) + '\n';
@@ -479,6 +486,7 @@ async function sendMessage(id, text, images, opts = {}) {
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   args.push('--permission-mode', permissionMode);
+  if (store.prefs.sessionTools !== false) args.push(...refMcpArgs(id, r.cwd)); // read_session / search_sessions (引用其他對話)
   try { fs.mkdirSync(ATTACH_DIR, { recursive: true }); args.push('--add-dir', ATTACH_DIR); } catch {} // 附加路徑的檔案放這裡：讓 Claude 不用另外要權限就能讀
   log('spawn', r.cwd, acct === ACC.MAIN ? '' : '[account ' + ACC.label(acct) + ']', args.join(' '));
   const proc = spawn(CLAUDE_BIN, CLAUDE.pre.concat(args), { cwd: r.cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -558,24 +566,21 @@ async function runSide(b) {
   let cwd = (sid && (r.cwd || sessionCwd(sid))) || (b.cwd ? path.resolve(normPath(b.cwd)) : null);
   if (!cwd || !fs.existsSync(cwd)) throw new Error('工作資料夾不存在: ' + (cwd || '(未設定)'));
   const fp = sid ? await findFile(sid) : null;
+  if (b.kind === 'btw') return btwAsk(sid, r, cwd, fp, b);
   const args = ['-p', '--output-format', 'json', '--no-session-persistence'];
   if (fp) args.push('--resume', sid, '--fork-session');
   let prompt, timeoutMs;
-  if (b.kind === 'btw') {
-    if (!fp) throw new Error('這個對話還沒有內容，/btw 要在已經開始的對話裡使用');
-    if (!String(b.text || '').trim()) throw new Error('用法：/btw 你的問題');
-    if (r.model) args.push('--model', r.model);
-    if (r.effort) args.push('--effort', r.effort);
-    args.push('--tools', '');
-    prompt = '[旁支提問 /btw：這是我在對話進行中順便問的問題。請根據目前為止的對話內容簡短回答；不要使用工具，也不要繼續或改變原本進行中的工作。]\n\n' + b.text;
-    timeoutMs = 5 * 60000;
-  } else {
+  {
     prompt = String(b.text || '').trim();
     if (!LOCAL_CMDS.test(prompt)) throw new Error('不支援的指令: ' + prompt);
     timeoutMs = 90000;
   }
   log('side', b.kind, cwd, args.join(' '));
   const acct = sid ? sessAcct(sid) : ACC.active(), env = await ACC.env(acct);
+  return runPrint(args, prompt, cwd, env, timeoutMs);
+}
+// one `claude -p --output-format json` run → { text, isError, durationMs, usage }
+function runPrint(args, prompt, cwd, env, timeoutMs) {
   return new Promise(resolve => {
     const p = spawn(CLAUDE_BIN, CLAUDE.pre.concat(args), { cwd, env, windowsHide: true });
     let out = '', err = '';
@@ -587,14 +592,334 @@ async function runSide(b) {
     p.on('close', code => {
       clearTimeout(timer);
       let o = null; try { o = JSON.parse(out.trim().split('\n').pop()); } catch {}
-      const r = o ? { text: String(o.result || (o.errors || []).join('\n') || ''), isError: !!o.is_error, durationMs: o.duration_ms, usage: o.usage }
-        : { isError: true, text: (err.trim() || out.trim() || `claude 結束 (code ${code})`).slice(-3000) };
-      if (r.isError && b.kind === 'btw') ACC.onError(acct, r.text, sid); else if (!r.isError && b.kind === 'btw') ACC.onSuccess(acct);
-      resolve(r);
+      resolve(o ? { text: String(o.result || (o.errors || []).join('\n') || ''), isError: !!o.is_error, durationMs: o.duration_ms, usage: o.usage }
+        : { isError: true, text: (err.trim() || out.trim() || `claude 結束 (code ${code})`).slice(-3000) });
     });
     p.stdin.on('error', () => {});
     p.stdin.end(prompt);
   });
+}
+
+// ---------- /btw 順帶一提：臨時對話（旁支），一個對話可以有好幾個 ----------
+// Each btw window is a side thread forked from the conversation (its own session id, chosen by the page), kept in
+// order in store.sessions[parent].btws. Follow-ups resume the same thread, so it remembers the earlier btw Q&A.
+// The original conversation is never touched. A thread has no built-in tools (only the read-only session tools, for
+// @ references) and stays out of the session list until it is promoted (升格): then it becomes an ordinary
+// conversation of the same folder, tools and all. ✕ discards a thread: its transcript goes to the trash.
+// While it is not promoted, the thread's transcript lives in data/btw-threads/ and is put back into
+// ~/.claude/projects only for the seconds claude is answering — so it never shows up in `claude --resume`.
+const BTW_MARK = '[旁支提問 /btw：';
+const BTW_PREFIX = BTW_MARK + '這是我在對話進行中順便問的問題。請根據目前為止的對話內容回答；不要繼續或改變原本進行中的工作。]\n\n';
+const BTW_STASH = path.join(DATA_DIR, 'btw-threads');
+const btwChain = new Map(); // thread id -> promise: questions of one thread run one at a time
+const isBtwThread = id => { const r = store.sessions[id]; return !!(r && r.btwOf); };
+function btwList(pr) { // the parent's threads, in display order (v1.9.71 kept a single one in pr.btw)
+  if (pr.btw && pr.btw.thread) { pr.btws = [pr.btw].concat(pr.btws || []); delete pr.btw; }
+  return pr.btws || (pr.btws = []);
+}
+function btwLive(thread, cwd) { return path.join(PROJECTS_DIR, encodeCwd(cwd), thread + '.jsonl'); }
+function btwStashed(thread) { return path.join(BTW_STASH, thread + '.jsonl'); }
+function btwWhere(thread, cwd) { // the transcript, wherever it is now
+  const s = btwStashed(thread); if (fs.existsSync(s)) return s;
+  const l = cwd && btwLive(thread, cwd); return l && fs.existsSync(l) ? l : null;
+}
+function moveSync(from, to) {
+  try { fs.renameSync(from, to); }
+  catch (e) { if (e.code !== 'EXDEV') throw e; fs.cpSync(from, to, { recursive: true }); fs.rmSync(from, { recursive: true, force: true }); }
+}
+// transcript (+ its <id>/ folder) between the stash and claude's projects folder
+function btwPut(thread, cwd, live) {
+  const a = btwStashed(thread), b = btwLive(thread, cwd), [from, to] = live ? [a, b] : [b, a];
+  if (!fs.existsSync(from)) return;
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  moveSync(from, to);
+  const fd = from.slice(0, -6), td = to.slice(0, -6);
+  if (fs.existsSync(fd)) { try { moveSync(fd, td); } catch {} }
+  scanCache.delete(from); scanIndex.delete(thread);
+}
+// a crash mid-answer can leave a thread in the projects folder: put every unpromoted thread back in the stash
+function btwStashAll() {
+  for (const r of Object.values(store.sessions)) if (r && r.btwOf && r.cwd) { try { btwPut(r.id, r.cwd, false); } catch (e) { log('btw stash', r.id, e.message); } }
+}
+// what /send and /btw take as attachments → API content blocks
+function contentBlocks(images) {
+  const content = [];
+  for (const im of images || []) {
+    if (!im) continue;
+    const title = String(im.name || '').slice(0, 200) || undefined;
+    if (im.kind === 'pdf' && im.data) content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: im.data }, title });
+    else if (im.kind === 'text' && typeof im.text === 'string') content.push({ type: 'document', source: { type: 'text', media_type: 'text/plain', data: im.text }, title });
+    else if (!im.kind && im.data) content.push({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } });
+  }
+  return content;
+}
+// one claude -p run with stream-json input (so attachments can go along) → { text, isError, usage }
+function runPrintStream(args, content, cwd, env, timeoutMs) {
+  return new Promise(resolve => {
+    const p = spawn(CLAUDE_BIN, CLAUDE.pre.concat(['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...args]), { cwd, env, windowsHide: true });
+    let buf = '', err = '', result = null;
+    const timer = setTimeout(() => { err += '\n逾時，已中止'; killTree(p.pid); }, timeoutMs);
+    p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+    p.stdout.on('data', d => {
+      buf += d; let i;
+      while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); if (o.type === 'result') result = o; } catch {} }
+    });
+    p.stderr.on('data', d => { err = (err + d).slice(-4000); });
+    p.on('error', e => { err += '\n' + e.message; });
+    p.on('close', code => {
+      clearTimeout(timer);
+      resolve(result ? { text: String(result.result || (result.errors || []).join('\n') || ''), isError: !!result.is_error, usage: result.usage }
+        : { isError: true, text: (err.trim() || `claude 結束 (code ${code})`).slice(-3000) });
+    });
+    p.stdin.on('error', () => {});
+    p.stdin.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
+  });
+}
+// b: { thread (uuid chosen by the page; new → fork), text, images, model, effort }
+async function btwAsk(sid, r, cwd, fp, b) {
+  if (!sid || !fp) throw new Error('這個對話還沒有內容，/btw 要在已經開始的對話裡使用');
+  const thread = String(b.thread || '').toLowerCase();
+  if (!UUID_RE.test(thread)) throw new Error('btw 視窗的 id 不對');
+  const text = String(b.text || '').trim();
+  const att = contentBlocks(b.images);
+  if (!text && !att.length) throw new Error('請輸入問題');
+  const prev = btwChain.get(thread) || Promise.resolve();
+  const job = prev.catch(() => {}).then(async () => {
+    const pr = rec(sid), list = btwList(pr);
+    let bt = list.find(x => x.thread === thread);
+    const tr = store.sessions[thread];
+    if (!bt && tr && !tr.btwOf) throw new Error('這個 id 已經是別的對話');
+    const known = bt && btwWhere(thread, cwd);
+    const model = b.model !== undefined ? b.model : (tr && tr.model != null ? tr.model : r.model);
+    const effort = b.effort !== undefined ? b.effort : (tr && tr.effort != null ? tr.effort : r.effort);
+    const args = ['--tools', '', ...refMcpArgs(thread, cwd)];
+    let base = bt ? bt.base : 0;
+    if (known) { btwPut(thread, cwd, true); args.push('--resume', thread); }
+    else {
+      try { base = (await refRounds(fp)).length; } catch {} // the thread starts with a copy of these rounds
+      args.push('--resume', sid, '--fork-session', '--session-id', thread);
+    }
+    if (model) args.push('--model', model);
+    if (effort) args.push('--effort', effort);
+    const acct = sessAcct(sid), env = await ACC.env(acct);
+    log('btw', sid, args.filter(a => !a.startsWith('{')).join(' '));
+    let res;
+    try { res = await runPrintStream(args, att.concat({ type: 'text', text: BTW_PREFIX + (text || '（請看附件）') }), cwd, env, 5 * 60000); }
+    finally { try { btwPut(thread, cwd, false); } catch (e) { log('btw stash', thread, e.message); } }
+    if (res.isError) ACC.onError(acct, res.text, sid); else ACC.onSuccess(acct);
+    if (btwWhere(thread, cwd)) { // the thread exists now: remember it (hidden from the list)
+      if (!bt) { bt = { thread, forkedAt: Date.now(), base }; list.push(bt); }
+      Object.assign(rec(thread), { btwOf: sid, cwd, acct, model: model ?? null, effort: effort ?? null });
+      saveStore();
+      broadcast({ type: 'btw', sid });
+    }
+    return { ...res, thread, forkedAt: bt ? bt.forkedAt : null };
+  });
+  btwChain.set(thread, job);
+  try { return await job; } finally { if (btwChain.get(thread) === job) btwChain.delete(thread); }
+}
+async function btwItems(thread, cwd, base) {
+  const f = btwWhere(thread, cwd); if (!f) return [];
+  const items = [];
+  for (const rd of (await refRounds(f)).slice(base || 0)) {
+    if (!rd.btw) continue;
+    items.push({ q: rd.user.replace(/(^|\n)〔btw〕/, '$1'), text: rd.parts.filter(p => p.who === 'Claude').map(p => p.text).join('\n\n'), state: 'done' });
+  }
+  return items;
+}
+// every btw thread of a conversation, in order (for reopening after a reload)
+async function btwGet(sid) {
+  const pr = store.sessions[sid]; if (!pr) return { threads: [] };
+  const cwd = pr.cwd || sessionCwd(sid), out = [];
+  for (const bt of btwList(pr)) {
+    if (!btwWhere(bt.thread, cwd) && !btwChain.has(bt.thread)) continue;
+    const tr = store.sessions[bt.thread] || {};
+    out.push({ thread: bt.thread, forkedAt: bt.forkedAt, model: tr.model ?? null, effort: tr.effort ?? null, busy: btwChain.has(bt.thread), items: await btwItems(bt.thread, cwd, bt.base) });
+  }
+  return { threads: out };
+}
+async function btwOrder(sid, order) {
+  const pr = store.sessions[sid]; if (!pr || !Array.isArray(order)) return { ok: true };
+  const list = btwList(pr), rank = new Map(order.map((t, i) => [String(t), i]));
+  list.sort((a, b) => (rank.has(a.thread) ? rank.get(a.thread) : 1e6) - (rank.has(b.thread) ? rank.get(b.thread) : 1e6));
+  saveStore();
+  return { ok: true };
+}
+// ✕: the thread's transcript goes to the trash (from the stash), and it is forgotten
+async function btwDiscard(sid, thread) {
+  if (btwChain.has(thread)) throw new Error('這個臨時對話還在回答中，等它好了再丟掉');
+  const pr = store.sessions[sid]; if (!pr) return { ok: true };
+  const list = btwList(pr), i = list.findIndex(x => x.thread === thread);
+  if (i < 0) return { ok: true };
+  const cwd = pr.cwd || sessionCwd(sid);
+  try { if (cwd) btwPut(thread, cwd, false); } catch {}
+  const f = btwStashed(thread), targets = [f, f.slice(0, -6)].filter(p => fs.existsSync(p));
+  if (targets.length) await toRecycleBin(targets);
+  list.splice(i, 1); delete store.sessions[thread]; saveStore();
+  return { ok: true };
+}
+// 升格: the thread becomes an ordinary conversation (back in claude's folder, shown in the list, tools on)
+async function btwPromote(sid, thread) {
+  if (btwChain.has(thread)) throw new Error('還有問題在回答中，等它好了再升格');
+  const pr = store.sessions[sid], list = pr ? btwList(pr) : [], bt = list.find(x => x.thread === thread);
+  const cwd = pr && (pr.cwd || sessionCwd(sid));
+  if (!bt || !cwd || !btwWhere(thread, cwd)) throw new Error('這個臨時對話還沒有內容可以升格');
+  const items = await btwItems(thread, cwd, bt.base);
+  btwPut(thread, cwd, true);
+  const t = rec(thread);
+  Object.assign(t, { btwFrom: sid, cwd, createdAt: Date.now(), updatedAt: Date.now(),
+    model: t.model ?? pr.model ?? null, effort: t.effort ?? pr.effort ?? null, permissionMode: pr.permissionMode ?? null, acct: sessAcct(sid),
+    title: ('btw：' + (items[0] ? items[0].q : '')).replace(/\s+/g, ' ').slice(0, 80) }); // 標題用第一個問題（右鍵可以改名）
+  delete t.btwOf;
+  list.splice(list.indexOf(bt), 1); saveStore();
+  log('btw promoted', sid, '->', thread);
+  broadcast({ type: 'sessions' });
+  return { id: thread };
+}
+
+// ---------- 引用其他對話 (@) ----------
+// A clean, token-light view of any conversation, for the @ reference in the composer (自動／全文) and for the
+// read_session / search_sessions tools (session-mcp.js) every claude run here gets. Only what people said and what
+// Claude answered; tool calls shrink to one line, tool output / thinking are left out. Read-only.
+const REF_MCP = 'sessions'; // MCP server name → tools mcp__sessions__read_session / mcp__sessions__search_sessions
+const REF_TOOLS = ['read_session', 'search_sessions'].map(t => `mcp__${REF_MCP}__${t}`);
+const REF_MAX_CHARS = 60000; // one read_session answer at most (≈ 15–60k tokens); more → ask for a range
+function estTokens(s) { // rough: CJK ≈ 1 token per character, everything else ≈ 4 characters per token
+  let cjk = 0; for (const ch of s) if (ch.codePointAt(0) >= 0x2e80) cjk++;
+  return Math.ceil(cjk + (s.length - cjk) / 4);
+}
+function refToolLine(b) {
+  const i = b.input || {};
+  const what = i.description || i.command || i.file_path || i.path || i.pattern || i.url || i.query || i.prompt || i.subject || '';
+  return `[工具 ${b.name}${what ? '：' + String(what).replace(/\s+/g, ' ').slice(0, 120) : ''}]`;
+}
+const refCache = new Map(); // file -> { mtimeMs, size, rounds }
+// the conversation as rounds: each round = one message of the user + everything Claude did/said until the next one
+async function refRounds(fp) {
+  const st = await fsp.stat(fp);
+  const c = refCache.get(fp);
+  if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.rounds;
+  const { messages } = await loadTranscript(fp);
+  const rounds = []; let cur = null;
+  const add = (who, text) => { if (!cur) { cur = { user: '', parts: [] }; rounds.push(cur); } cur.parts.push({ who, text }); };
+  for (const m of messages) {
+    if (m.role === 'system') { add('系統', m.text); continue; }
+    if (m.role === 'task') { for (const n of m.notes || []) add('系統', `[背景工作 ${n.status || ''}：${String(n.summary || '').slice(0, 200)}]`); continue; }
+    const texts = [];
+    for (const b of m.blocks) {
+      if (b.type === 'text') texts.push(b.text);
+      else if (b.type === 'tool_use') texts.push(refToolLine(b));
+      else if (b.type === 'file') texts.push(`[附件：${b.name}]`);
+      else if (b.type === 'image') texts.push('[圖片]');
+    }
+    if (!texts.length) continue; // tool results / thinking only
+    if (m.role === 'user') {
+      cur = { user: texts.join('\n'), parts: [] }; rounds.push(cur);
+      if (/(^|\n)〔btw〕/.test(cur.user)) cur.btw = true; // a /btw question (see cleanUserText)
+      cur.parts.push({ who: '使用者', text: cur.user });
+    } else {
+      const last = cur && cur.parts[cur.parts.length - 1];
+      if (last && last.who === 'Claude') last.text += '\n' + texts.join('\n'); else add('Claude', texts.join('\n'));
+    }
+  }
+  refCache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, rounds });
+  return rounds;
+}
+function refRoundText(r, i) { return `## 第 ${i + 1} 輪\n` + r.parts.map(p => `[${p.who}] ${p.text}`).join('\n\n'); }
+// session id, or an unambiguous prefix of one (agents often keep only the first 8 characters)
+async function refResolve(idOrPrefix) {
+  const q = String(idOrPrefix || '').trim().toLowerCase();
+  if (!/^[0-9a-f-]{4,36}$/.test(q)) throw new Error('session_id 格式不對：' + idOrPrefix);
+  const list = await listSessions();
+  const hits = list.filter(s => s.id === q || s.id.startsWith(q));
+  if (!hits.length) throw new Error('找不到這個對話：' + idOrPrefix);
+  if (hits.length > 1 && !hits.some(s => s.id === q)) throw new Error('有多個對話符合「' + idOrPrefix + '」，請給完整的 session_id');
+  return hits.find(s => s.id === q) || hits[0];
+}
+const fmtTs = ms => { const d = new Date(ms); return isNaN(d) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+function refHeader(s, n) {
+  return `# 對話：${s.title}\nsession_id：${s.id}｜資料夾：${s.cwd || '(未知)'}｜共 ${n} 輪｜最後更新：${fmtTs(s.updatedAt)}${s.running ? '｜⚠ 這個對話正在執行中，內容可能還在增加' : ''}`;
+}
+// opts: { from, to } (1-based round numbers) | { last } | { full: true } | nothing = outline + last 3 rounds
+async function refRead(idOrPrefix, opts = {}) {
+  const s = await refResolve(idOrPrefix);
+  const fp = await findFile(s.id);
+  if (!fp) throw new Error('這個對話還沒有內容');
+  const rounds = await refRounds(fp), n = rounds.length;
+  const head = refHeader(s, n);
+  if (opts.full) {
+    const text = head + '\n\n' + rounds.map(refRoundText).join('\n\n');
+    return { session: s, rounds: n, text, tokens: estTokens(text) };
+  }
+  let from, to, outline = false;
+  const int = v => (v == null || v === '' ? null : Math.trunc(Number(v)));
+  if (int(opts.from) != null || int(opts.to) != null) { from = Math.max(1, int(opts.from) || 1); to = Math.min(n, int(opts.to) || n); }
+  else { const last = Math.max(1, int(opts.last) || 3); from = Math.max(1, n - last + 1); to = n; outline = int(opts.last) == null; }
+  const parts = [head];
+  if (outline && n > to - from + 1) // the default view: what every round was about, then the last rounds in full
+    parts.push('### 各輪開頭（要看哪一段，用 from / to 指定輪數）\n' + rounds.map((r, i) => `${i + 1}. ${(r.user || '(無使用者訊息)').replace(/\s+/g, ' ').slice(0, 80)}`).join('\n'));
+  let body = '', cut = 0;
+  for (let i = from - 1; i < to; i++) {
+    const t = refRoundText(rounds[i], i);
+    if (body && body.length + t.length > REF_MAX_CHARS) { cut = i + 1; break; }
+    body += (body ? '\n\n' : '') + (t.length > REF_MAX_CHARS ? t.slice(0, REF_MAX_CHARS) + '\n…(這一輪太長，已截斷)' : t);
+  }
+  if (n) parts.push(body);
+  if (cut) parts.push(`…(內容太長，只到第 ${cut - 1} 輪；用 from=${cut} 繼續讀)`);
+  if (!n) parts.push('(這個對話沒有可讀的內容)');
+  const text = parts.join('\n\n');
+  return { session: s, rounds: n, text, tokens: estTokens(text) };
+}
+// the user's own messages of a conversation (short, and what best tells what it was about), cached per file
+const refPromptCache = new Map(); // file -> { mtimeMs, size, text }
+async function refPrompts(fp) {
+  let st; try { st = await fsp.stat(fp); } catch { return ''; }
+  const c = refPromptCache.get(fp);
+  if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.text;
+  let text = '';
+  try { text = (await refRounds(fp)).map(r => r.user).filter(Boolean).join('\n').slice(0, 300000); } catch {}
+  refPromptCache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, text });
+  return text;
+}
+// Search done here, not by the agent: (1) the caller's own folder first, (2) titles and folder names,
+// (3) only then the user's messages. Returns a few candidates with a snippet — a few hundred tokens.
+async function refSearch(query, { cwd, exclude, limit } = {}) {
+  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const here = cwd ? path.resolve(cwd).toLowerCase() : null;
+  const max = Math.min(10, Math.max(1, Number(limit) || 5));
+  const cands = [];
+  for (const s of await listSessions()) {
+    if (s.id === exclude || s.scratch) continue;
+    const same = here && s.cwd && path.resolve(s.cwd).toLowerCase() === here;
+    const title = String(s.title || '').toLowerCase(), folder = baseOf(s.cwd).toLowerCase(), cwdL = String(s.cwd || '').toLowerCase();
+    let score = same ? 3 : 0, snippet = '', matched = 0;
+    if (terms.length) {
+      let prompts = null;
+      for (const t of terms) {
+        let hit = false;
+        if (title.includes(t)) { score += 6; hit = true; }
+        if (folder.includes(t)) { score += 4; hit = true; } else if (cwdL.includes(t)) { score += 2; hit = true; }
+        if (!hit) { // (3) the user's own messages
+          if (prompts == null) { const fp = await findFile(s.id); prompts = fp ? await refPrompts(fp) : ''; }
+          const i = prompts.toLowerCase().indexOf(t);
+          if (i >= 0) { score += 2; hit = true; if (!snippet) snippet = prompts.slice(Math.max(0, i - 40), i + 60).replace(/\s+/g, ' '); }
+        }
+        if (hit) matched++;
+      }
+      if (!matched) continue;
+      score += matched === terms.length ? 5 : 0;
+    } else if (!same) continue; // no query: the conversations of this folder, newest first
+    cands.push({ s, score, snippet });
+  }
+  cands.sort((a, b) => b.score - a.score || b.s.updatedAt - a.s.updatedAt);
+  return cands.slice(0, max).map(({ s, snippet }) => ({ id: s.id, title: s.title, folder: s.cwd, updated: fmtTs(s.updatedAt), running: s.running, snippet }));
+}
+function baseOf(p) { return String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''; }
+// --mcp-config for a claude run in session `sid`: session-mcp.js talks back to this server (token read from data/)
+function refMcpArgs(sid, cwd) {
+  const cfg = { mcpServers: { [REF_MCP]: { type: 'stdio', command: process.execPath, args: [path.join(APP_DIR, 'session-mcp.js')],
+    env: { CLICTRL_PORT: String(PORT), CLICTRL_SID: sid || '', CLICTRL_CWD: cwd || '' } } } };
+  return ['--mcp-config', JSON.stringify(cfg), '--allowedTools', ...REF_TOOLS];
 }
 
 // A turn starts (our message, or claude reporting a finished background task on its own) / ends (its result).
@@ -783,7 +1108,18 @@ function switchImpact(to) {
   }
   return { from: ACC.fullName(ACC.active()), to: ACC.fullName(to), target: ACC.status(to), runs: list };
 }
-function killTree(pid) { if (!pid) return; try { spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} }
+function killTree(pid) {
+  if (!pid) return;
+  if (IS_WIN) { try { spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} return; }
+  // POSIX: collect the whole tree first (children re-parent once their parent dies), then kill it
+  const all = [], walk = p => {
+    all.push(p);
+    let out = ''; try { out = execFileSync('pgrep', ['-P', String(p)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch {}
+    for (const c of out.split(/\s+/).filter(Boolean)) walk(Number(c));
+  };
+  walk(pid);
+  for (const p of all) { try { process.kill(p, 'SIGKILL'); } catch {} }
+}
 // Stop every claude we started, save the store, and end this process — used by the 關閉/重啟後端 buttons and by a
 // takeover. killTree detaches taskkill, so the tree is still taken down after process.exit returns.
 function hardExit() {
@@ -983,6 +1319,14 @@ setInterval(() => { const now = Date.now(); for (const r of Object.values(store.
 
 // ---------- OS helpers ----------
 function findBrowser() {
+  if (IS_MAC) {
+    const apps = ['Google Chrome.app/Contents/MacOS/Google Chrome', 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      'Brave Browser.app/Contents/MacOS/Brave Browser', 'Chromium.app/Contents/MacOS/Chromium'];
+    const c = [];
+    for (const base of ['/Applications', path.join(os.homedir(), 'Applications')]) for (const a of apps) c.push(path.join(base, a));
+    return c.find(p => { try { return fs.existsSync(p); } catch { return false; } });
+  }
+  if (!IS_WIN) return null;
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', pf = process.env.ProgramFiles || 'C:\\Program Files', la = process.env.LOCALAPPDATA || '';
   const c = [path.join(pf86, 'Microsoft\\Edge\\Application\\msedge.exe'), path.join(pf, 'Microsoft\\Edge\\Application\\msedge.exe'),
     path.join(la, 'Microsoft\\Edge\\Application\\msedge.exe'), path.join(pf, 'Google\\Chrome\\Application\\chrome.exe'),
@@ -1011,6 +1355,19 @@ function applyWindowScheme() {
 // 對話內容都在伺服器，重開不會掉；只有輸入框裡還沒送出的草稿會不見。
 function reopenWindow() {
   const profile = path.join(DATA_DIR, 'browser-profile');
+  if (!IS_WIN) {
+    // ask every browser process of this profile to quit (SIGTERM = normal quit), force after 6 s, then reopen
+    const pids = () => { try { return execFileSync('pgrep', ['-f', '--user-data-dir=' + profile], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split(/\s+/).filter(Boolean).map(Number); } catch { return []; } };
+    for (const p of pids()) { try { process.kill(p, 'SIGTERM'); } catch {} }
+    const until = Date.now() + 6000;
+    const tick = () => {
+      const left = pids();
+      if (left.length && Date.now() < until) return setTimeout(tick, 200);
+      for (const p of left) { try { process.kill(p, 'SIGKILL'); } catch {} }
+      setTimeout(openWindow, 400);
+    };
+    return tick();
+  }
   const ps = `
 $ProgressPreference = 'SilentlyContinue'
 $prof = $env:CC_PROFILE
@@ -1030,8 +1387,28 @@ function openWindow() {
   const b = findBrowser();
   if (b) applyWindowScheme();
   if (b) spawn(b, ['--app=' + url, '--user-data-dir=' + path.join(DATA_DIR, 'browser-profile'), '--window-size=1400,900', '--no-first-run', '--no-default-browser-check', '--disable-features=Translate'], { detached: true, stdio: 'ignore' }).unref();
-  else spawn('cmd.exe', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  else if (IS_WIN) spawn('cmd.exe', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  else spawn(IS_MAC ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
 }
+// macOS: run an AppleScript; resolves with its stdout (trimmed), or null when cancelled / failed
+function osa(script, env) {
+  return new Promise(resolve => execFile('osascript', ['-e', script], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 0 },
+    (err, out) => resolve(err ? null : (String(out || '').trim() || null))));
+}
+const osaPick = (kind, prompt, initial) => osa(`
+set p to "${prompt}"
+set initDir to system attribute "CC_INIT"
+activate
+try
+  if initDir is not "" then
+    set r to (choose ${kind} with prompt p default location (POSIX file initDir))
+  else
+    set r to (choose ${kind} with prompt p)
+  end if
+  return POSIX path of r
+on error
+  return ""
+end try`, { CC_INIT: initial && fs.existsSync(initial) ? initial : '' }).then(p => p ? (p.length > 1 ? p.replace(/\/$/, '') : p) : null);
 function psEncoded(script) { return Buffer.from(script, 'utf16le').toString('base64'); }
 // 工作列圖示上的小圓點：黃＝有對話在等你回答、藍＝有對話跑完還沒看（數字是對話數）。前端算好數字後傳來，交給常駐的 PowerShell
 // 小幫手（taskbar-badge.ps1）處理：它把這個 App 視窗的圖示換成「原圖示＋圓點」，黃色增加時工作列按鈕還會閃爍。
@@ -1058,6 +1435,7 @@ function pickFolder(initial) {
   // The real Windows folder picker (IFileOpenDialog with FOS_PICKFOLDERS): select a folder and press 選擇資料夾, or press it
   // with nothing selected to take the folder you are currently looking at. (The old OpenFileDialog "Folder Selection"
   // trick made Open walk into a sub-folder instead of returning.)
+  if (IS_MAC) return osaPick('folder', '選擇工作資料夾', initial);
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1128,6 +1506,7 @@ $w.Close()`;
   });
 }
 function pickFile(initial) {
+  if (IS_MAC) return osaPick('file of type {"public.html", "public.svg-image"}', '選擇要瀏覽的網頁檔案', initial);
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1147,6 +1526,17 @@ $w.Close()`;
 }
 // Move files/folders to the Windows Recycle Bin (recoverable), not a permanent delete.
 function toRecycleBin(paths) {
+  if (!IS_WIN) return new Promise((resolve, reject) => {
+    // macOS 14+ has /usr/bin/trash; older systems go through Finder. Both move to the Trash (Finder's 「放回原處」 works).
+    const done = (err, stderr) => {
+      const left = paths.filter(p => fs.existsSync(p));
+      if (left.length) reject(new Error('無法移到垃圾桶: ' + left.join(', ') + (stderr ? '\n' + String(stderr).trim() : '')));
+      else resolve();
+    };
+    if (fs.existsSync('/usr/bin/trash')) return execFile('/usr/bin/trash', paths, { timeout: 60000 }, (e, o, se) => done(e, se));
+    const list = paths.map(p => `POSIX file ${JSON.stringify(p)}`).join(', ');
+    execFile('osascript', ['-e', `tell application "Finder" to delete {${list}}`], { timeout: 60000 }, (e, o, se) => done(e, se));
+  });
   const ps = `
 Add-Type -AssemblyName Microsoft.VisualBasic
 $paths = $env:CC_PATHS | ConvertFrom-Json
@@ -1166,6 +1556,7 @@ foreach ($p in $paths) {
 }
 async function deleteSession(id) {
   if (runs.has(id)) throw new Error('這個對話正在執行，請先按停止再刪除');
+  for (const bt of btwList(rec(id)).slice()) await btwDiscard(id, bt.thread).catch(() => {}); // its /btw side threads go too
   const fp = await findFile(id);
   const targets = [];
   if (fp && fp.startsWith(PROJECTS_DIR + path.sep) && path.basename(fp) === id + '.jsonl') {
@@ -1182,6 +1573,20 @@ async function deleteSession(id) {
   return { deleted: targets };
 }
 function openConsole(cwd, command, env = cleanEnv()) {
+  if (IS_MAC) {
+    // Terminal.app does not inherit our environment (a sub account's token lives there), so write a one-shot
+    // .command script (owner-only) that sets it up, deletes itself, and runs the command. Only fixed strings + a UUID.
+    const q = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+    const keep = ['PATH', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'];
+    const lines = ['#!/bin/zsh', `rm -f -- "$0"`, `cd ${q(cwd)} || exit 1`];
+    for (const k of keep) { if (env[k] != null) lines.push(`export ${k}=${q(env[k])}`); else lines.push(`unset ${k}`); }
+    lines.push(command, 'exec "${SHELL:-/bin/zsh}" -l');
+    const dir = path.join(DATA_DIR, 'term'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const f = path.join(dir, crypto.randomUUID() + '.command');
+    fs.writeFileSync(f, lines.join('\n') + '\n', { mode: 0o700 });
+    spawn('open', ['-a', 'Terminal', f], { detached: true, stdio: 'ignore' }).unref();
+    return;
+  }
   // `start` gives the PowerShell window its own visible console. Only fixed strings + a UUID go on the command line.
   spawn('cmd.exe', [`/c start "Claude" powershell.exe -NoExit -Command "${command}"`], { cwd, windowsVerbatimArguments: true, windowsHide: true, detached: true, stdio: 'ignore', env }).unref();
 }
@@ -1233,10 +1638,11 @@ try {
 } catch (e) { log('cannot watch', CLAUDE_DIR, e.message); }
 setInterval(() => { if (clients.size) refreshAuth(); }, 5 * 60000);
 function normPath(p) {
-  p = String(p || '').trim().replace(/^file:\/\/\/?/i, '');
+  p = String(p || '').trim().replace(IS_WIN ? /^file:\/\/\/?/i : /^file:\/\/(localhost)?/i, '');
   try { p = decodeURIComponent(p); } catch {}
-  const m = p.match(/^\/([a-zA-Z])\/(.*)$/); // git-bash style /c/Users/...
+  const m = IS_WIN && p.match(/^\/([a-zA-Z])\/(.*)$/); // git-bash style /c/Users/...
   if (m) p = m[1] + ':\\' + m[2];
+  if (!IS_WIN && p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
   return p;
 }
 
@@ -1303,8 +1709,8 @@ async function serveLocalHtml(p, req, res) {
   try { tok = decodeURIComponent(i < 0 ? rest : rest.slice(0, i)); raw = i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)); } catch { res.writeHead(400); return res.end('bad path'); }
   if (tok !== TOKEN) { res.writeHead(401); return res.end('unauthorized'); }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
-  const fp = path.resolve(raw.replace(/\//g, '\\'));
-  if (!/^[a-zA-Z]:\\/.test(fp)) { res.writeHead(404); return res.end('not found'); } // 只收磁碟機的絕對路徑（不收網路路徑 \\host）
+  const fp = IS_WIN ? path.resolve(raw.replace(/\//g, '\\')) : path.resolve('/' + raw.replace(/^\/+/, ''));
+  if (IS_WIN && !/^[a-zA-Z]:\\/.test(fp)) { res.writeHead(404); return res.end('not found'); } // 只收磁碟機的絕對路徑（不收網路路徑 \\host）
   const type = LH_TYPES[path.extname(fp).toLowerCase()];
   if (!type) { res.writeHead(415); return res.end('unsupported type'); }
   let st; try { st = await fsp.stat(fp); } catch { res.writeHead(404); return res.end('not found'); }
@@ -1503,6 +1909,10 @@ const server = http.createServer(async (req, res) => {
       if (act === 'poke' && M === 'DELETE') return json(res, 200, { ok: cancelPoke(id) });
       if (act === 'compactcheck' && M === 'GET') return json(res, 200, await compactCheck(id));
       if (act === 'stop' && M === 'POST') return json(res, 200, { ok: stopRun(id) });
+      if (act === 'btw' && M === 'GET') return json(res, 200, await btwGet(id));
+      if (act === 'btwdiscard' && M === 'POST') { const b = await readBody(req); return json(res, 200, await btwDiscard(id, String(b.thread || '').toLowerCase())); }
+      if (act === 'btwpromote' && M === 'POST') { const b = await readBody(req); return json(res, 200, await btwPromote(id, String(b.thread || '').toLowerCase())); }
+      if (act === 'btworder' && M === 'POST') { const b = await readBody(req); return json(res, 200, await btwOrder(id, b.order)); }
       if (act === 'perm' && M === 'POST') { const b = await readBody(req); return json(res, 200, { ok: answerPerm(id, b.requestId, b) }); }
       if (act === 'terminal' && M === 'POST') {
         const cwd = sessionCwd(id); if (!cwd || !fs.existsSync(cwd)) return json(res, 400, { error: '資料夾不存在' });
@@ -1510,6 +1920,16 @@ const server = http.createServer(async (req, res) => {
         openConsole(cwd, exists ? `claude --resume ${id}` : 'claude', await ACC.env(sessAcct(id)));
         return json(res, 200, { ok: true });
       }
+    }
+    // 引用其他對話：/api/ref/read?id=&from=&to=&last=&full=1　/api/ref/search?q=&cwd=&exclude=&limit=
+    if (p === '/api/ref/read' && M === 'GET') {
+      const q = k => u.searchParams.get(k);
+      const r = await refRead(q('id'), { from: q('from'), to: q('to'), last: q('last'), full: q('full') === '1' });
+      return json(res, 200, { id: r.session.id, title: r.session.title, cwd: r.session.cwd, updatedAt: r.session.updatedAt, rounds: r.rounds, tokens: r.tokens, text: r.text });
+    }
+    if (p === '/api/ref/search' && M === 'GET') {
+      const q = k => u.searchParams.get(k);
+      return json(res, 200, { results: await refSearch(q('q'), { cwd: q('cwd') ? normPath(q('cwd')) : null, exclude: q('exclude'), limit: q('limit') }) });
     }
     if (p === '/api/pick-folder' && M === 'POST') { const b = await readBody(req); return json(res, 200, { path: await pickFolder(normPath(b.initial)) }); }
     if (p === '/api/pick-file' && M === 'POST') { const b = await readBody(req); return json(res, 200, { path: await pickFile(normPath(b.initial)) }); }
@@ -1519,7 +1939,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/reveal' && M === 'POST') {
       const b = await readBody(req); const fp = path.resolve(normPath(b.path));
       if (!fs.existsSync(fp)) return json(res, 404, { error: '找不到: ' + fp });
-      if (fs.statSync(fp).isDirectory()) spawn('explorer.exe', [fp], { detached: true, stdio: 'ignore' }).unref();
+      if (IS_MAC) spawn('open', fs.statSync(fp).isDirectory() ? [fp] : ['-R', fp], { detached: true, stdio: 'ignore' }).unref();
+      else if (fs.statSync(fp).isDirectory()) spawn('explorer.exe', [fp], { detached: true, stdio: 'ignore' }).unref();
       else spawn('explorer.exe', ['/select,', fp], { detached: true, stdio: 'ignore' }).unref();
       return json(res, 200, { ok: true });
     }
@@ -1555,6 +1976,8 @@ process.on('uncaughtException', e => log('uncaught', e.stack || String(e)));
 // If it is idle, it is replaced right away (so a restart always runs the current code, with no waiting);
 // if a conversation is running there, it is left alone and we only open a window onto it.
 function portPid(port) {
+  if (!IS_WIN) return new Promise(resolve => execFile('lsof', ['-nP', `-iTCP@127.0.0.1:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' },
+    (err, out) => { const n = Number(String(out || '').trim().split(/\s+/)[0]); resolve(n || null); }));
   return new Promise(resolve => execFile('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true, encoding: 'utf8' }, (err, out) => {
     const line = (out || '').split(/\r?\n/).find(l => new RegExp(`127\\.0\\.0\\.1:${port}\\s.*LISTENING`).test(l));
     resolve(line ? Number(line.trim().split(/\s+/).pop()) : null);
@@ -1606,6 +2029,7 @@ server.listen(PORT, '127.0.0.1', () => {
   try { fs.writeFileSync(LOG_FILE, ''); } catch {}
   log(`CLI Controller v${APP_VERSION} listening on http://127.0.0.1:${PORT}/?t=${TOKEN}`);
   log('claude:', [CLAUDE_BIN, ...CLAUDE.pre].join(' '));
+  btwStashAll(); // btw threads left in claude's folder by a crash go back to the stash
   lastClientSeen = Date.now();
   if (!NO_OPEN) openWindow();
   refreshAuth();

@@ -525,7 +525,7 @@ img.thumb:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--bord
 @container (max-width: 380px) { #btnCmds { display: none; } } /* typing / still opens the command menu */
 
 /* ---------- / commands, saved prompts ---------- */
-#cmdList { overflow-y: auto; padding: 4px; flex: 1; }
+#cmdList, #refList { overflow-y: auto; padding: 4px; flex: 1; }
 .cmdname { font: 600 12.5px var(--mono); white-space: nowrap; color: var(--text); }
 .ppitem.on .cmdname { color: var(--accent); }
 .cmdarg { font-family: var(--mono); font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
@@ -552,7 +552,7 @@ img.thumb:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--bord
 .btwin { flex: 1; min-width: 0; height: 30px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 0 10px; outline: none; transition: border-color .12s, box-shadow .15s; }
 .btwin:focus { border-color: color-mix(in srgb, var(--accent) 65%, var(--border)); box-shadow: var(--ring); }
 .btwrow .btn { height: 30px; }
-#promptPop, #cmdPop { position: absolute; bottom: calc(100% - 2px); left: max(16px, calc((100% - 860px) / 2)); right: max(16px, calc((100% - 860px) / 2));
+#promptPop, #cmdPop, #refPop { position: absolute; bottom: calc(100% - 2px); left: max(16px, calc((100% - 860px) / 2)); right: max(16px, calc((100% - 860px) / 2));
   background: var(--elev); border: 1px solid var(--border2); border-radius: 12px; box-shadow: var(--shadow-pop); display: flex; flex-direction: column; max-height: 55vh; z-index: 20; overflow: hidden; }
 .pphead { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel); min-height: 40px; }
 .pptitle { font-weight: 600; font-size: 13px; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
@@ -741,3 +741,58 @@ img.thumb:hover { border-color: color-mix(in srgb, var(--accent) 60%, var(--bord
 .ufcol { cursor: pointer; transition: background-color .12s, opacity .12s; border-radius: 6px; }
 .ufcol:hover { background: var(--panel2); opacity: 1; }
 .ufcol:hover .ufn { color: var(--accent); }
+
+/* ---------- @ 引用其他對話 ---------- */
+#refHint { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.refmeta { font-size: 11px; color: var(--faint); font-family: var(--mono); white-space: nowrap; }
+.refhere { font-size: 10px; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 50%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 6px; font-weight: 500; }
+.att.ref .fchip { height: 64px; box-sizing: border-box; max-width: 260px; }
+.att.ref .fchip svg { color: var(--accent); }
+.fchip.refsent { cursor: pointer; }
+.fchip.refsent:hover { border-color: var(--accent); }
+#refList .group.gbracket { margin-top: 4px; }
+#refList .sitem.on { background: var(--panel2); }
+#refList .group.gbracket .sitem.on::before { content: '>'; color: var(--bk); font: 800 13px/1 var(--mono); text-align: left; text-shadow: 0 0 8px var(--bk); }
+#refList .sitem.on .stitle { color: var(--text); }
+#refList .ghead { cursor: default; }
+#refList .ghead:hover { background: none; }
+#refList .ghead .refhere { margin-left: 2px; }
+
+/* ---------- /btw 臨時對話視窗：展開在中間、其他的縮小斜放在右側（台前調度風格） ---------- */
+.btwhd .btwpromote { font-weight: 500; font-size: 12px; height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; }
+.btwhd .btwpromote:disabled { opacity: .4; cursor: not-allowed; }
+.btwhint { align-self: stretch; text-align: center; padding: 4px 8px; line-height: 1.5; }
+.btwwin { transform-origin: 0 0; transition: transform .38s cubic-bezier(.2, .85, .25, 1), width .38s cubic-bezier(.2, .85, .25, 1), opacity .3s, box-shadow .25s; }
+.btwwin.btw-parked { transform: var(--park); cursor: pointer; box-shadow: 0 18px 50px rgba(0, 0, 0, .45), 0 0 0 1px var(--border2); }
+.btwwin.btw-parked.hot { transform: var(--park-hover); box-shadow: 0 22px 60px rgba(0, 0, 0, .5), 0 0 0 2px color-mix(in srgb, var(--accent) 60%, transparent); }
+.btwwin.btw-parked > * { pointer-events: none; user-select: none; }
+.btwwin.btw-parked.dragging { transition: width .38s, opacity .3s; z-index: 31; cursor: grabbing; transform: var(--park-hover); }
+.btwwin.closing { transform-origin: 50% 50%; transform: scale(.92); opacity: 0; pointer-events: none; transition: transform .22s ease, opacity .22s ease; }
+.btwwin.shake { animation: btwshake .42s ease; }
+@keyframes btwshake { 0%, 100% { translate: 0; } 20% { translate: -9px; } 40% { translate: 8px; } 60% { translate: -5px; } 80% { translate: 3px; } }
+/* 輸入區：平常一行；⌄ 展開附件、@、模型、程度 */
+.btwcomp { position: relative; border-top: 1px solid var(--border); background: var(--panel); }
+.btwcomp .btwrow { border-top: 0; align-items: flex-end; }
+textarea.btwin { height: 30px; min-height: 30px; max-height: 160px; resize: none; padding: 5px 10px; line-height: 1.45; font: inherit; font-size: 13px; color: var(--text); overflow-y: auto; }
+.btwfold svg { transition: transform .2s; }
+.btwfold.on svg { transform: rotate(180deg); }
+.btwfold.on { color: var(--accent); }
+.btwmore { display: flex; align-items: center; gap: 6px; padding: 0 8px 8px; flex-wrap: wrap; }
+.btwmore[hidden], .btwatts[hidden] { display: none; }
+.btwatts { display: flex; flex-wrap: wrap; gap: 10px; padding: 10px 8px 0; }
+.btwcomp #refPop { left: 8px; right: 8px; max-height: 260px; }
+.btwcap { position: absolute; z-index: 30; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 11.5px; color: var(--muted);
+  cursor: pointer; white-space: nowrap; overflow: hidden; animation: btwcapIn .3s ease .12s both; touch-action: none; }
+.btwcap .btwcaptx { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.btwcap svg { color: var(--accent); flex: none; }
+.btwcap:hover { color: var(--text); }
+.btwcap .btwdot { width: 7px; height: 7px; border-radius: 50%; background: var(--link, #4a90d9); display: none; flex: none; box-shadow: 0 0 6px var(--link, #4a90d9); }
+.btwcap.new .btwdot { display: inline-block; }
+@keyframes btwcapIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .btwwin { transition: none; } .btwcap, .btwwin.shake { animation: none; } }
+/* 懸停縮圖右上角的 ✕ */
+.btwx { position: absolute; z-index: 32; opacity: 0; transform: scale(.6); pointer-events: none; width: 20px; height: 20px; padding: 0; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: var(--elev); border: 1px solid var(--border2); color: var(--muted); cursor: pointer; box-shadow: var(--shadow-card); transition: opacity .22s ease .06s, transform .32s cubic-bezier(.2, .85, .25, 1) .06s, background-color .12s, color .12s, border-color .12s; }
+.btwx.show { opacity: 1; transform: none; pointer-events: auto; }
+.btwx:hover { background: var(--err); border-color: var(--err); color: #fff; }
+.btwx[hidden] { display: none; }

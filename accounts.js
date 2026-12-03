@@ -43,7 +43,38 @@ module.exports = function createAccounts({ store, saveStore, log, broadcast, cle
 
   // ---------- tokens (DPAPI) ----------
   const PS_EXE = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // macOS: no DPAPI. A random 256-bit key lives in the login Keychain (this Mac, this user only) and the token is
+  // AES-256-GCM encrypted with it; stored as "mac1:" + base64(iv | tag | ciphertext).
+  const KC = ['-s', 'MyCliController', '-a', 'subaccount-token-key'];
+  let macKey = null;
+  const sec = args => new Promise(res => execFile('/usr/bin/security', args, { encoding: 'utf8', timeout: 20000 }, (e, out) => res(e ? null : String(out || '').trim())));
+  async function keychainKey(create) {
+    if (macKey) return macKey;
+    let hex = await sec(['find-generic-password', ...KC, '-w']);
+    if (!hex && create) {
+      hex = crypto.randomBytes(32).toString('hex');
+      if ((await sec(['add-generic-password', ...KC, '-l', 'Claude CLI Controller', '-U', '-w', hex])) == null) hex = null;
+    }
+    if (!hex || !/^[0-9a-f]{64}$/.test(hex)) return null;
+    return (macKey = Buffer.from(hex, 'hex'));
+  }
+  async function macCrypt(protect, text) {
+    const fail = () => new Error('無法' + (protect ? '加密' : '解密') + '副帳號 token（金鑰存在這台 Mac 的「鑰匙圈」，只能在這台電腦、這個使用者下使用）');
+    const key = await keychainKey(protect); if (!key) throw fail();
+    try {
+      if (protect) {
+        const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv);
+        const ct = Buffer.concat([c.update(text, 'utf8'), c.final()]);
+        return 'mac1:' + Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64');
+      }
+      if (!String(text).startsWith('mac1:')) throw fail();
+      const b = Buffer.from(text.slice(5), 'base64'), d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12));
+      d.setAuthTag(b.subarray(12, 28));
+      return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
+    } catch (e) { throw fail(); }
+  }
   function dpapi(protect, text) {
+    if (process.platform === 'darwin') return macCrypt(protect, text);
     return new Promise((resolve, reject) => {
       const script = 'Add-Type -AssemblyName System.Security; $s=[Security.Cryptography.DataProtectionScope]::CurrentUser; ' + (protect
         ? '[Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($env:CC_IN),$null,$s))'
